@@ -47,9 +47,11 @@ void AlphaChooser::setRects()
     float totalWidth = 0.0f;
     float maxHeight = 0.0f;
 	for( int i=0; i<mAlphaString.length(); i++ ){
+        // Check texture validity before accessing dimensions
+        if( !mAlphaTextures[i] ) return;
         totalWidth += mAlphaTextures[i].getWidth();
         maxHeight = max( maxHeight, (float)mAlphaTextures[i].getHeight() );
-    }    
+    }
     const float hPadding = 20.0f;
     const float vTopPadding = 11.0f;
     const float vBottomPadding = 9.0f;
@@ -118,16 +120,34 @@ void AlphaChooser::setNumberAlphaPerChar( float *numberAlphaPerChar )
 }
 
 void AlphaChooser::update( )
-{    
-    Vec2f interfaceSize = getRoot()->getInterfaceSize();    
+{
+    Vec2f interfaceSize = getRoot()->getInterfaceSize();
+
+    // If rects are empty but textures are valid, we need to initialize rects
+    // This handles the case where textures weren't ready during setup()
+    bool needsRectInit = mAlphaRects.empty() && !mAlphaTextures.empty();
+    if (needsRectInit) {
+        // Check if all textures are now valid
+        bool allTexturesValid = true;
+        for (int i = 0; i < mAlphaTextures.size(); i++) {
+            if (!mAlphaTextures[i]) {
+                allTexturesValid = false;
+                break;
+            }
+        }
+        if (allTexturesValid) {
+            setRects();
+        }
+    }
+
     if (mInterfaceSize != interfaceSize) {
         mInterfaceSize = interfaceSize;
-        setRects();        
+        setRects();
     }
 }
 
 void AlphaChooser::draw()
-{	        
+{
     // we'll use the bright blue components to draw by frequency
     float r = BRIGHT_BLUE.r;
     float g = BRIGHT_BLUE.g;
@@ -135,8 +155,11 @@ void AlphaChooser::draw()
 
     gl::color( ColorA( r, g, b, mOpacity * 0.125f ) );
     gl::drawLine( mFullRect.getUpperLeft(), mFullRect.getUpperRight() );
-            
+
     for( int i=0; i<27; i++ ){
+        // Check if texture is valid before drawing
+        if( !mAlphaTextures[i] ) continue;
+
         float c = mNumberAlphaPerChar[i];
         if ( mAlphaString[i] == mAlphaChar ) {
             gl::color( ColorA( 1.0f, 1.0f, 1.0f, 1.0f * mOpacity ) );
@@ -148,12 +171,20 @@ void AlphaChooser::draw()
         }
         mAlphaTextures[i].enableAndBind();
         gl::drawSolidRect( mAlphaRects[i] );
-        mAlphaTextures[i].disable();            
+        mAlphaTextures[i].disable();
     }
 }
 
 float AlphaChooser::getHeight()
 {
-    return mFullRect.getHeight();
+    // If rects haven't been initialized yet, return a reasonable default height
+    // This prevents layout issues when getHeight() is called before setRects() completes
+    float height = mFullRect.getHeight();
+    if (height <= 0.0f) {
+        // Return approximate height based on typical character size
+        // This matches the vTopPadding (11) + typical char height (~20) + vBottomPadding (9)
+        return 40.0f;
+    }
+    return height;
 }
 

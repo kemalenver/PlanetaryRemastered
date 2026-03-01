@@ -1,5 +1,23 @@
 # Planetary
 
+## 2026 Improvements
+
+I've decided to pull remastered in to its own repo so that I can maintain it and keep a record of changes easier. I'll kep the repo public. Here are the changes for version 1.4 / 1.41
+
+- UI auto-hides when mirroring to Apple TV or Mac
+- Output matches secondary display aspect ratio and fills the screen
+- Alerts enabled for notification of Version 2 launch
+- Resolution increased :: sharper rendering
+- Frame rate unlocked to 60fps (engine maximum)
+- Improved MSAA + rendering pipeline enhancements
+- Refined iPhone layout
+- Improved toolbar spacing for smoother control
+- Eliminated long-standing launch crash
+- Fixed music not found on first launch
+- Restored missing button icons
+- Resolved camera reset glitches
+- Resolved crash where playing a track not in the library might result in a crash
+
 ## 2020-Fixup
 
 The changes included in this branch stop it from being mergeable to master.  Too many dependencies and small things were changed or included.  On a positive note this branch can be checked out and run immediately using Xcode 12.

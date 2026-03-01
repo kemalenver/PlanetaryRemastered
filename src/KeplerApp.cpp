@@ -1,6 +1,9 @@
 #include <vector>
 #include <cmath>
 
+#include <OpenGLES/ES2/gl.h>
+#include <OpenGLES/ES2/glext.h>
+
 #include "cinder/app/AppCocoaTouch.h"
 #include "cinder/app/Renderer.h"
 #include "cinder/Surface.h"
@@ -50,6 +53,8 @@
 #include "ParticleController.h"
 #include "TextureLoader.h"
 #include "TaskQueue.h"
+#include "OneSignalHelper.h"
+#include "ExternalDisplayHelper.h"
 
 using namespace ci;
 using namespace ci::app;
@@ -58,12 +63,12 @@ using namespace bloom;
 
 float G_ZOOM			= 0;
 int G_CURRENT_LEVEL		= 0;
-bool G_DEBUG			= true;
+bool G_DEBUG			= false;
 bool G_AUTO_MOVE		= false;
 bool G_SHOW_SETTINGS	= false;
 bool G_DRAW_RINGS		= true;
 bool G_DRAW_TEXT		= true;
-int G_NUM_PARTICLES		= 25;
+int G_NUM_PARTICLES		= 256;
 int G_NUM_DUSTS			= 250;
 
 class KeplerApp : public AppCocoaTouch {
@@ -90,6 +95,8 @@ class KeplerApp : public AppCocoaTouch {
 	virtual void	draw();
 	void			drawNoArtists();
     void            drawScene();
+    void            drawScene3D(CameraPersp* camera, bool skipUI); // Helper for 3D rendering
+    void            drawScene3DOnly(CameraPersp* customCamera = NULL); // Draw just 3D content without UI
 
     // convenience methods for Flurry
     void            logEvent(const string &event);
@@ -143,6 +150,7 @@ class KeplerApp : public AppCocoaTouch {
 // DATA/TRUTH BITS:
 	State               mState;
 	Data                mData;
+	size_t              mLastLibraryArtistCount; // Track library size to detect spurious change notifications
 
 // ORIENTATION
     OrientationHelper mOrientationHelper;    
@@ -157,6 +165,7 @@ class KeplerApp : public AppCocoaTouch {
     double              mCurrentTrackPlayheadTime;
     double              mPlayheadUpdateSeconds;
     ipod::Player::State mCurrentPlayState;
+    double              mLastTrackChangeTime; // Prevent duplicate track change processing
 		
 // CAMERA PERSP
 	CameraPersp		mCam;
@@ -283,12 +292,20 @@ class KeplerApp : public AppCocoaTouch {
 	float			mSelectionTime;
     bool            mRemainingSetupCalled; // setup() is short and fast, remainingSetup() is slow
     bool            mUiComplete;
+    
+// EXTERNAL DISPLAY
+    bool            mExternalDisplayConnected;
+    CameraPersp     mExternalCam; // Separate camera for external display with correct aspect ratio
+    void            onExternalDisplayChanged(bool connected);
+    static void     externalDisplayCallback(bool connected, void* userData);
+    void            updateExternalCamera(); // Update external camera with correct aspect ratio
 };
 
 void KeplerApp::prepareSettings(Settings *settings)
 {
+    // Enable high-resolution display (Retina)
+    settings->enableHighDensityDisplay();
 
-    
     // start requesting events ASAP
     mOrientationHelper.setup();
 }
@@ -296,18 +313,51 @@ void KeplerApp::prepareSettings(Settings *settings)
 void KeplerApp::setup()
 {
 //    float t = getElapsedSeconds();
+
+    // Support both landscape orientations (left and right)
+    getSignalSupportedOrientations().connect( [] () -> uint32_t {
+        return InterfaceOrientation::LandscapeRight | InterfaceOrientation::LandscapeLeft;
+    });
     
-	
+    /// Set frame rate to display's maximum refresh rate
+    /// Supports ProMotion displays (120Hz) and standard displays (60Hz)
+    float maxFrameRate = 60.0f; // Default fallback
+    if (@available(iOS 10.3, *)) {
+        UIScreen *mainScreen = [UIScreen mainScreen];
+        NSInteger maxFPS = mainScreen.maximumFramesPerSecond;
+        maxFrameRate = (float)maxFPS;
+        NSLog(@"Display supports maximum refresh rate: %ld fps", (long)maxFPS);
+    }
+    setFrameRate(maxFrameRate);
+    
+//    float longest = max( getWindowSize().x, getWindowSize().y );
+//    bool isIPhone = (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPhone);
+    
+//    if ( longest >= 1200) {
+//        setFrameRate(120);
+//        console() << "Setting frame rate to 120 fps (device: " << (isIPhone ? "iPhone" : "iPad") << ", longest dimension: " << longest << ")" << endl;
+//    } else {
+//        console() << "Using default frame rate (device: " << (isIPhone ? "iPhone" : "iPad") << ", longest dimension: " << longest << ")" << endl;
+//    }
+    
+    // Enable dithering to reduce gradient banding artifacts in textures
+    glEnable(GL_DITHER);
     
     mRemainingSetupCalled = false;
     mUiComplete = false;
 	mState.setup();
+	mLastLibraryArtistCount = 0; // Initialize library change detection
+	mLastTrackChangeTime = 0.0; // Initialize track change debouncing
     
-    mState.setup();
+    // Initialize external display monitoring
+    mExternalDisplayConnected = false;
+    initExternalDisplayMonitoring(&KeplerApp::externalDisplayCallback, this);
+    
+//    mState.setup();
     
     //    console() << "G_IS_IPAD2: " << G_IS_IPAD2 << endl;
     
-    G_NUM_PARTICLES = 80;
+    G_NUM_PARTICLES = 160;
     G_NUM_DUSTS = 5000;
     
     mOrientationHelper.registerOrientationChanged( this, &KeplerApp::orientationChanged );    
@@ -368,9 +418,9 @@ void KeplerApp::initTextures()
     //   ...it's Font() that's slow (~50ms per font?)
     DataSourceRef aux   = loadResource( "AauxPro-Black.ttf");
 	mFontHuge			= Font( aux, 100 );
-	mFontSmall			= Font( aux, 16 );
-	mFontMedium			= Font( aux, 18 );
-	mFontBig            = Font( aux, 24 );
+	mFontSmall			= Font( aux, 14 );
+	mFontMedium			= Font( aux, 16 );
+	mFontBig            = Font( aux, 21 );
 
     DataSourceRef medi  = loadResource( "UnitRoundedOT-Medi.otf" );
 	mFontMedi           = Font( medi, 14 );
@@ -385,14 +435,20 @@ void KeplerApp::initTextures()
     
     gl::Texture::Format mipFmt;
     mipFmt.enableMipmapping( true );
-    mipFmt.setMinFilter( GL_LINEAR_MIPMAP_LINEAR );    
-    mipFmt.setMagFilter( GL_LINEAR ); // TODO: experiment with GL_NEAREST where appropriate
-    
+    mipFmt.setMinFilter( GL_LINEAR_MIPMAP_LINEAR );
+    mipFmt.setMagFilter( GL_LINEAR );
+
     gl::Texture::Format repeatMipFmt;
     repeatMipFmt.enableMipmapping( true );
-    repeatMipFmt.setMinFilter( GL_LINEAR_MIPMAP_LINEAR );    
-    repeatMipFmt.setMagFilter( GL_LINEAR ); // TODO: experiment with GL_NEAREST where appropriate
-    repeatMipFmt.setWrap( GL_REPEAT, GL_REPEAT );    
+    repeatMipFmt.setMinFilter( GL_LINEAR_MIPMAP_LINEAR );
+    repeatMipFmt.setMagFilter( GL_LINEAR );
+    repeatMipFmt.setWrap( GL_REPEAT, GL_REPEAT );
+
+    // Sharp format for UI elements that should remain crisp (icons, buttons)
+    gl::Texture::Format sharpFmt;
+    sharpFmt.enableMipmapping( true );
+    sharpFmt.setMinFilter( GL_LINEAR_MIPMAP_NEAREST ); // Sharper mipmap transitions
+    sharpFmt.setMagFilter( GL_NEAREST ); // Crisp magnification
 
     //////////
     
@@ -423,7 +479,7 @@ void KeplerApp::initTextures()
     mTextures.addRequest( DOTTED_TEX,                 "dotted.png",           repeatMipFmt );
     mTextures.addRequest( PLAYHEAD_PROGRESS_TEX,      "playheadProgress.png", repeatMipFmt );
     mTextures.addRequest( RINGS_TEX,                  "rings.png" );
-    mTextures.addRequest( UI_BUTTONS_TEX,			  "uiButtons.png" );
+    mTextures.addRequest( UI_BUTTONS_TEX,			  "uiButtons.png", sharpFmt ); // Use sharp format for crisp UI icons
     mTextures.addRequest( ATMOSPHERE_TEX,             "atmosphere.png",            mipFmt );
     mTextures.addRequest( ATMOSPHERE_DIRECTIONAL_TEX, "atmosphereDirectional.png", mipFmt );
     mTextures.addRequest( ATMOSPHERE_SUN_TEX,         "atmosphereSun.png",         mipFmt );
@@ -441,8 +497,42 @@ void KeplerApp::initTextures()
 void KeplerApp::onTextureLoaderComplete( TextureLoader* loader )
 {
     float t = getElapsedSeconds();
-    
-    
+
+    // Apply anisotropic filtering to all loaded textures for better quality at oblique angles
+    // Check if anisotropic filtering extension is supported
+    GLfloat maxAnisotropy = 0.0f;
+    glGetFloatv(GL_MAX_TEXTURE_MAX_ANISOTROPY_EXT, &maxAnisotropy);
+
+    if (maxAnisotropy > 1.0f) {
+        // Clamp to 8x anisotropic filtering (good balance between quality and performance)
+        GLfloat anisotropyLevel = std::min(8.0f, maxAnisotropy);
+        NSLog(@"Enabling %gx anisotropic filtering (max supported: %g)", anisotropyLevel, maxAnisotropy);
+
+        // Apply anisotropic filtering to planet cloud textures
+        const int cloudTextures[] = {P_CLOUDS_1, P_CLOUDS_2, P_CLOUDS_3, P_CLOUDS_4, P_CLOUDS_5,
+                                      M_CLOUDS_1, M_CLOUDS_2, M_CLOUDS_3, M_CLOUDS_4, M_CLOUDS_5};
+        for (int i = 0; i < 10; i++) {
+            if (mTextures[cloudTextures[i]]) {
+                mTextures[cloudTextures[i]].bind();
+                glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, anisotropyLevel);
+                mTextures[cloudTextures[i]].unbind();
+            }
+        }
+
+        // Apply to key visual textures that benefit most from anisotropic filtering
+        const int keyTextures[] = {SKY_DOME_TEX, GALAXY_DOME_TEX, GALAXY_TEX, DARK_MATTER_TEX,
+                                    ATMOSPHERE_TEX, ATMOSPHERE_DIRECTIONAL_TEX, RINGS_TEX};
+        for (int i = 0; i < 7; i++) {
+            if (mTextures[keyTextures[i]]) {
+                mTextures[keyTextures[i]].bind();
+                glTexParameterf(GL_TEXTURE_2D, GL_TEXTURE_MAX_ANISOTROPY_EXT, anisotropyLevel);
+                mTextures[keyTextures[i]].unbind();
+            }
+        }
+    } else {
+        NSLog(@"Anisotropic filtering not supported on this device");
+    }
+
     // CLOUD TEXTURE VECTOR
 	mCloudTextures.push_back( mTextures[P_CLOUDS_1] );
     mCloudTextures.push_back( mTextures[P_CLOUDS_2] );
@@ -616,7 +706,7 @@ void KeplerApp::onTextureLoaderComplete( TextureLoader* loader )
     console() << "setupEnd: " << getElapsedSeconds() << std::endl;
 
     mUiComplete = true;
-    
+
     std::cout << (getElapsedSeconds() - t) << " seconds to onTextureLoaderComplete()" << std::endl;
 }
 
@@ -1156,11 +1246,32 @@ bool KeplerApp::onSettingsPanelButtonPressed( BloomSceneEventRef event )
             break;
             
 		case SettingsPanel::DEBUG_FEATURE:
+            
+            
+//            [[NSNotificationCenter defaultCenter] addObserver: *this
+//                                                     selector:@selector(screenDidConnect:)
+//                                                         name:UIScreenDidConnectNotification
+//                                                       object:nil];
+            
+            std::cout << "has external window: " << UIApplication.sharedApplication.windows.count << std::endl;
+            
+            
+            UIApplication.sharedApplication.windows.lastObject.screen = UIScreen.mainScreen;
+            UIApplication.sharedApplication.windows.lastObject.makeKeyAndVisible;
+//            if (UIScreen.screens.count > 1) {
+//
+//
+//            } else {
+//                std::cout << "Just iPad screen: " << UIScreen.screens[1].bounds.size.width << std::endl;
+//            }
+            
 			G_DEBUG = !G_DEBUG;
 			if( G_DEBUG )	mNotificationOverlay.show( mTextures[UI_BUTTONS_TEX], Area( uw*2, uh*2, uw*3, uh*3 ), "DEBUG MODE" );
 			else			mNotificationOverlay.show( mTextures[UI_BUTTONS_TEX], Area( uw*2, uh*2, uw*3, uh*3 ), offArea, "DEBUG MODE" );
             mSettingsPanel.setDebugOn( G_DEBUG );
             break;
+			
+
 			
 		case SettingsPanel::AUTO_MOVE:
 			if( G_SHOW_SETTINGS ){
@@ -1266,6 +1377,15 @@ bool KeplerApp::onPlayControlsButtonPressed( BloomSceneEventRef event )
             mSettingsPanel.setVisible( G_SHOW_SETTINGS ); // FIXME: animate
             mUiLayer.setShowSettings( G_SHOW_SETTINGS );
             break;
+
+        case PlayControls::AIRPLAY_CONTROL:
+        {
+            std::cout << "AirPlay button pressed from PlayControls!" << std::endl;
+            logEvent("AirPlay Button Selected");
+            UIView* nativeView = (__bridge UIView*)getWindow()->getNative();
+            showAirPlayPicker((__bridge void*)nativeView, 100, 100, 50, 50);
+        }
+        break;
 
         case PlayControls::SLIDER:
             // TODO: Flurry log?
@@ -1531,10 +1651,22 @@ void KeplerApp::update()
 
         // processes pending nodes
 		mWorld.initNodes( mData.mArtists, mFontMedi, mFontMediTiny, mHighResSurfaces, mLowResSurfaces, mNoAlbumArtSurface );
-        
+
         mAlphaChooser.setNumberAlphaPerChar( mData.mNormalizedArtistsPerChar );
+
+		// Store library size to detect spurious library change notifications
+		mLastLibraryArtistCount = mData.mArtists.size();
+
 		mLoadingScreen.setVisible( false ); // TODO: remove from scene graph, clean up textures
         mMainBloomNodeRef->setVisible( true );
+
+        // Force orientation update now that UI is visible and window size is final
+        mOrientationNodeRef->setInterfaceOrientation( mOrientationHelper.getInterfaceOrientation(), false );
+
+        // Initialize OneSignal and request push notification permission now that visualization is visible
+        initializeOneSignal("PRIVATE");
+        requestOneSignalPermission();
+        
 		mUiLayer.setIsPanelOpen( true );
 
         // and then make sure we know about the current track if there is one...
@@ -1866,9 +1998,10 @@ void KeplerApp::updateCamera()
 
 void KeplerApp::draw()
 {
+    // DRAW TO MAIN DISPLAY (device screen)
 	gl::clear( Color( 0, 0, 0 ), true );
 	if( mData.getState() != Data::LoadStateComplete ){
-        // just for loading sc
+        // just for loading screen
 		mBloomSceneRef->deepDraw();
 	} else if( mData.mArtists.size() == 0 ){
 		drawNoArtists();
@@ -1877,8 +2010,38 @@ void KeplerApp::draw()
 	}
     
     const GLenum discards[]  = {GL_DEPTH_ATTACHMENT_OES};
-//    glBindFramebuffer(GL_FRAMEBUFFER, framebuffer);
     glDiscardFramebufferEXT(GL_FRAMEBUFFER_OES,1,discards);
+    
+    // DRAW TO EXTERNAL DISPLAY (if connected)
+    if (mExternalDisplayConnected && hasExternalDisplay()) {
+        GLuint externalFBO = getExternalDisplayFramebuffer();
+        if (externalFBO > 0 && mData.getState() == Data::LoadStateComplete && mData.mArtists.size() > 0) {
+            // Update external camera to match current main camera position but with correct aspect ratio
+            updateExternalCamera();
+            
+            // Save main context
+            void* mainContext = getMainGLContext();
+            
+            // Switch to external display context and setup
+            beginExternalDisplayRendering();
+            
+            // Clear external display
+            gl::clear( Color( 0, 0, 0 ), true );
+            
+            // Draw 3D scene to external display with external camera
+            drawScene3DOnly(&mExternalCam);
+            
+            // Present external display
+            endExternalDisplayRendering();
+            
+            // Restore main context
+            restoreMainGLContext(mainContext);
+            
+            // Restore viewport for main display (just in case)
+            Vec2i mainSize = getWindowSize();
+            glViewport(0, 0, mainSize.x, mainSize.y);
+        }
+    }
 }
 
 void KeplerApp::drawNoArtists()
@@ -1909,6 +2072,13 @@ void KeplerApp::drawNoArtists()
 
 
 void KeplerApp::drawScene()
+{
+    // Draw 3D content with UI
+    drawScene3D(&mCam, false);
+}
+
+// Helper method for 3D rendering - can skip UI for external display
+void KeplerApp::drawScene3D(CameraPersp* camera, bool skipUI)
 {	
 	vector<Node*> unsortedNodes = mWorld.getUnsortedNodes( G_ALBUM_LEVEL, G_TRACK_LEVEL );
 	Node *artistNode = mState.getSelectedArtistNode();
@@ -1918,7 +2088,7 @@ void KeplerApp::drawScene()
 	vector<Node*> sortedNodes = mWorld.sortNodes( unsortedNodes );	
 		
     gl::enableDepthWrite();
-    gl::setMatrices( mCam );
+    gl::setMatrices( *camera );
     
 // SKYDOME
     Color c = Color( CM_HSV, mPinchPer * 0.2f + 0.475f, 1.0f - mPinchPer * 0.5f, 1.0f );
@@ -2198,19 +2368,43 @@ void KeplerApp::drawScene()
 		gl::disableDepthWrite();        
     }
 	
-    // UILayer and PlayControls draw here:
-    mBloomSceneRef->deepDraw();
+    // UILayer and PlayControls draw here (unless skipUI is true):
+    if (!skipUI) {
+        mBloomSceneRef->deepDraw();
+    }
+}
+
+// Draw only 3D content (for external display) - no UI
+void KeplerApp::drawScene3DOnly(CameraPersp* customCamera)
+{
+    // Use custom camera if provided, otherwise use main camera
+    CameraPersp* camera = customCamera ? customCamera : &mCam;
+    
+    // Draw 3D scene without UI
+    drawScene3D(camera, true);  // skipUI = true
 }
 
 bool KeplerApp::onPlayerLibraryChanged( ipod::Player *player )
-{	
+{
+    // iOS sometimes sends spurious MPMediaLibraryDidChangeNotification events
+    // Check if the library actually changed before doing an expensive full reset
+    size_t currentArtistCount = mData.mArtists.size();
+
+    if (currentArtistCount > 0 && currentArtistCount == mLastLibraryArtistCount) {
+        // Library size hasn't changed - likely a spurious notification
+        NSLog(@"Ignoring spurious library change notification (artist count unchanged: %zu)", currentArtistCount);
+        return false;
+    }
+
+    NSLog(@"Library changed detected: %zu -> querying new library", mLastLibraryArtistCount);
+
     // RESET:
 	mLoadingScreen.setVisible( true ); // TODO: reload textures, add back to mBloomSceneRef
-    mMainBloomNodeRef->setVisible( false );    
+    mMainBloomNodeRef->setVisible( false );
     mPlaylistChooser.clearTextures();
     mState.setup();
     mLoadingScreen.setArtistProgress( -1 );
-    mLoadingScreen.setPlaylistProgress( -1 );    
+    mLoadingScreen.setPlaylistProgress( -1 );
     mData.setup();
 	mWorld.setup();
     logEvent("Player Library Changed");
@@ -2218,33 +2412,44 @@ bool KeplerApp::onPlayerLibraryChanged( ipod::Player *player )
 }
 
 bool KeplerApp::onPlayerTrackChanged( ipod::Player *player )
-{	   
+{
 //    logEvent("Player Track Changed");
+
+    // Debounce rapid track changes - iOS can send duplicate notifications
+    // Skip if we processed a track change less than 100ms ago
+    double currentTime = getElapsedSeconds();
+    if (currentTime - mLastTrackChangeTime < 0.1) {
+        NSLog(@"Ignoring duplicate track change notification (%.3f seconds since last)", currentTime - mLastTrackChangeTime);
+        return false;
+    }
 
     if (mPlayControls.isPlayheadDragging()) {
         mPlayControls.cancelPlayheadDrag();
         mPlayControls.setPlayheadValue(0.0f);
-        mIpodPlayer.setPlayheadTime( 0.0f );        
+        mIpodPlayer.setPlayheadTime( 0.0f );
     }
-    
+
 	if (mIpodPlayer.hasPlayingTrack()) {
 
         // to be sure...
-        mPlayControls.enablePlayerControls();                    
-        
+        mPlayControls.enablePlayerControls();
+
         // temporarily remember the previous track info
         ipod::TrackRef previousTrack = mPlayingTrack;
-        
+
         // cache the new track
         mPlayingTrack = mIpodPlayer.getPlayingTrack();
 
         // only ask for id once
         uint64_t trackId = mPlayingTrack->getItemId();
-        
+
         if (previousTrack && previousTrack->getItemId() == trackId) {
-            // skip spurious change event
+            // skip spurious change event (same track ID)
             return false;
         }
+
+        // Record this track change to prevent duplicate processing
+        mLastTrackChangeTime = currentTime;
 
         // remember the previous node
         Node* prevSelectedNode = mState.getSelectedNode();
@@ -2369,11 +2574,17 @@ bool KeplerApp::onPlayerStateChanged( ipod::Player *player )
     mPlayControls.setPlayingOn(isPlaying);
     
     // be sure the track moon and elapsed time things get an update:
-    mPlayheadUpdateSeconds = -1;    
+    mPlayheadUpdateSeconds = -1;
 
     // make sure mCurrentTrack and mWorld.mPlayingTrackNode are taken care of,
     // unless we're just continuing to play a track we're already aware of
-    if ((!wasPaused && isPlaying) || firstRun) {
+    // Also check if track was just changed to avoid duplicate processing when both
+    // MPMusicPlayerControllerPlaybackStateDidChangeNotification and
+    // MPMusicPlayerControllerNowPlayingItemDidChangeNotification fire together
+    double timeSinceLastTrackChange = getElapsedSeconds() - mLastTrackChangeTime;
+    bool trackJustChanged = (timeSinceLastTrackChange < 0.2); // Within 200ms
+
+    if (((!wasPaused && isPlaying) || firstRun) && !trackJustChanged) {
         onPlayerTrackChanged( player );
     }
     
@@ -2398,6 +2609,71 @@ void KeplerApp::logEvent(const string &event, const map<string,string> &params)
    
 }
 
+// External display callback - static function that forwards to instance method
+void KeplerApp::externalDisplayCallback(bool connected, void* userData)
+{
+    KeplerApp* app = static_cast<KeplerApp*>(userData);
+    if (app) {
+        app->onExternalDisplayChanged(connected);
+    }
+}
 
+// Handle external display connection/disconnection
+void KeplerApp::onExternalDisplayChanged(bool connected)
+{
+    mExternalDisplayConnected = connected;
+    
+    // Update AirPlay button icon (only if UI is initialized)
+    if (mUiComplete) {
+        mPlayControls.setAirPlayOn(connected);
+    }
+    
+    if (connected) {
+        float width, height;
+        getExternalDisplaySize(&width, &height);
+        std::cout << "External display connected: " << width << "x" << height << std::endl;
+        logEvent("External Display Connected");
+        updateExternalCamera();
+        
+        // Reduce main display frame rate to save power when external display is active
+        setFrameRate(30);
+        std::cout << "Reduced main display frame rate to 30 fps" << std::endl;
+    } else {
+        std::cout << "External display disconnected" << std::endl;
+        logEvent("External Display Disconnected");
+        
+        // Restore original frame rate
+        float maxFrameRate = 60.0f; // Default fallback
+        if (@available(iOS 10.3, *)) {
+            UIScreen *mainScreen = [UIScreen mainScreen];
+            NSInteger maxFPS = mainScreen.maximumFramesPerSecond;
+            maxFrameRate = (float)maxFPS;
+            NSLog(@"Display supports maximum refresh rate: %ld fps", (long)maxFPS);
+        }
+        setFrameRate(maxFrameRate);
+    }
+}
+
+// Update external camera with correct aspect ratio for external display
+void KeplerApp::updateExternalCamera()
+{
+    if (!mExternalDisplayConnected) {
+        return;
+    }
+    
+    float extWidth, extHeight;
+    getExternalDisplaySize(&extWidth, &extHeight);
+    
+    if (extWidth > 0 && extHeight > 0) {
+        float externalAspectRatio = extWidth / extHeight;
+        
+        // Copy main camera settings but use external display's aspect ratio
+        mExternalCam = mCam;
+        mExternalCam.setPerspective(mFov, externalAspectRatio, 0.001f, 2000.0f);
+        
+        std::cout << "External camera updated - Aspect ratio: " << externalAspectRatio 
+                  << " (main: " << getWindowAspectRatio() << ")" << std::endl;
+    }
+}
 
 CINDER_APP_COCOA_TOUCH( KeplerApp, RendererGl )

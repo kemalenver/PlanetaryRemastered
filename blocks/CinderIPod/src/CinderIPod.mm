@@ -18,19 +18,45 @@ Track::~Track()
 
 string Track::getTitle()
 {
-    return string([[m_media_item valueForProperty: MPMediaItemPropertyTitle] UTF8String]);
+    id item = [m_media_item valueForProperty: MPMediaItemPropertyTitle];
+    if(item) {
+        return string([item UTF8String]);
+    } else {
+        return string("");
+    }
 }
 string Track::getAlbumTitle()
 {
-    return string([[m_media_item valueForProperty: MPMediaItemPropertyAlbumTitle] UTF8String]);
+    id item = [m_media_item valueForProperty: MPMediaItemPropertyAlbumTitle];
+    if(item) {
+        return string([item UTF8String]);
+    } else {
+        // Log tracks that are missing album title
+        NSString *title = [m_media_item valueForProperty: MPMediaItemPropertyTitle];
+        NSString *artist = [m_media_item valueForProperty: MPMediaItemPropertyArtist];
+        NSLog(@"Track missing album title - Title: \"%@\", Artist: \"%@\"", 
+              title ? title : @"(no title)", 
+              artist ? artist : @"Unknown");
+        return string("Unknown");
+    }
 }
 string Track::getArtist()
 {
-    return string([[m_media_item valueForProperty: MPMediaItemPropertyArtist] UTF8String]);
+    id item = [m_media_item valueForProperty: MPMediaItemPropertyArtist];
+    if(item) {
+        return string([item UTF8String]);
+    } else {
+        return string("Unknown");
+    }
 }
 string Track::getAlbumArtist()
 {
-	return string([[m_media_item valueForProperty: MPMediaItemPropertyAlbumArtist] UTF8String]);
+    id item = [m_media_item valueForProperty: MPMediaItemPropertyAlbumArtist];
+    if(item) {
+        return string([item UTF8String]);
+    } else {
+        return string("");
+    }
 }
 uint64_t Track::getAlbumId()
 {
@@ -159,13 +185,23 @@ void Playlist::pushTrack(Track *track)
 string Playlist::getGenre()
 {
 	MPMediaItem *item = [getMediaItemCollection() representativeItem];
-	return string([[item valueForProperty: MPMediaItemPropertyGenre] UTF8String]);
+	id genreValue = [item valueForProperty: MPMediaItemPropertyGenre];
+	if(genreValue) {
+		return string([genreValue UTF8String]);
+	} else {
+		return string("");
+	}
 }
 
 string Playlist::getAlbumTitle()
 {
     MPMediaItem *item = [getMediaItemCollection() representativeItem];
-    return string([[item valueForProperty: MPMediaItemPropertyAlbumTitle] UTF8String]);
+    id albumTitle = [item valueForProperty: MPMediaItemPropertyAlbumTitle];
+    if(albumTitle) {
+        return string([albumTitle UTF8String]);
+    } else {
+        return string("");
+    }
 }
 
 string Playlist::getArtistName()
@@ -181,7 +217,12 @@ string Playlist::getArtistName()
 string Playlist::getAlbumArtistName()
 {
 	MPMediaItem *item = [getMediaItemCollection() representativeItem];
-	return string([[item valueForProperty: MPMediaItemPropertyAlbumArtist] UTF8String]);
+	id albumArtist = [item valueForProperty: MPMediaItemPropertyAlbumArtist];
+	if(albumArtist) {
+		return string([albumArtist UTF8String]);
+	} else {
+		return string("");
+	}
 }
     
 string Playlist::getPlaylistName()
@@ -357,19 +398,70 @@ PlaylistRef getArtist(const uint64_t &artist_id)
 vector<PlaylistRef> getArtists( std::function<void(float)> progress )
 {
     vector<PlaylistRef> artists;
-    
-    MPMediaQuery *query = [MPMediaQuery artistsQuery];
 
-//	MPMediaQuery *query = [[MPMediaQuery alloc] init];
-//	[query addFilterPredicate: [MPMediaPropertyPredicate
-//								predicateWithValue: [NSNumber numberWithInteger: MPMediaTypeMusic]
-//								forProperty: MPMediaItemPropertyMediaType
-//								]];
-//	[query setGroupingType: MPMediaGroupingAlbumArtist];    
-    
+    // Check and request media library authorization
+    MPMediaLibraryAuthorizationStatus status = [MPMediaLibrary authorizationStatus];
+
+    if (status == MPMediaLibraryAuthorizationStatusNotDetermined) {
+        NSLog(@"Media Library: Requesting authorization...");
+
+        // Need to request permission - use dispatch_semaphore to wait for response
+        dispatch_semaphore_t semaphore = dispatch_semaphore_create(0);
+        __block MPMediaLibraryAuthorizationStatus finalStatus = status;
+
+        // Request authorization on main thread (required for iOS permission dialogs)
+        dispatch_async(dispatch_get_main_queue(), ^{
+            [MPMediaLibrary requestAuthorization:^(MPMediaLibraryAuthorizationStatus authStatus) {
+                NSLog(@"Media Library Authorization Status: %ld", (long)authStatus);
+                finalStatus = authStatus;
+                dispatch_semaphore_signal(semaphore);
+            }];
+        });
+
+        // Wait for user response (with timeout)
+        dispatch_time_t timeout = dispatch_time(DISPATCH_TIME_NOW, 60 * NSEC_PER_SEC);
+        long result = dispatch_semaphore_wait(semaphore, timeout);
+
+        if (result != 0) {
+            NSLog(@"Media Library Authorization: Timeout waiting for user response");
+            return artists; // Return empty array on timeout
+        }
+
+        status = finalStatus;
+        NSLog(@"Media Library: Authorization complete, status: %ld", (long)status);
+    }
+
+    if (status != MPMediaLibraryAuthorizationStatusAuthorized) {
+        NSLog(@"Media Library Access Denied or Restricted");
+        return artists; // Return empty array if not authorized
+    }
+
+    NSLog(@"Media Library: Authorized, querying artists...");
+
+    MPMediaQuery *query = [MPMediaQuery artistsQuery];
     NSArray *query_groups = [query collections];
-    
     int count = [query_groups count];
+    NSLog(@"Media Library: Found %d artist groups", count);
+
+    // If no artists found on first query, wait and retry once
+    // This handles the case where iOS hasn't made the library accessible yet
+    if (count == 0) {
+        NSLog(@"Media Library: No artists on first query, waiting 2 seconds and retrying...");
+        [NSThread sleepForTimeInterval:2.0];
+
+        query = [MPMediaQuery artistsQuery];
+        query_groups = [query collections];
+        count = [query_groups count];
+        NSLog(@"Media Library: After retry, found %d artist groups", count);
+
+        if (count == 0) {
+            NSLog(@"Media Library: WARNING - Still no artists found!");
+            NSLog(@"Media Library: This could mean:");
+            NSLog(@"  1. Device has no music");
+            NSLog(@"  2. Music library hasn't fully synced");
+            NSLog(@"  3. Library is still initializing");
+        }
+    }
     
     for(MPMediaItemCollection *group in query_groups){
         PlaylistRef artist = PlaylistRef(new Playlist(group));
@@ -384,9 +476,17 @@ vector<PlaylistRef> getArtists( std::function<void(float)> progress )
 
 vector<PlaylistRef> getPlaylists( std::function<void(float)> progress )
 {
-    MPMediaQuery *query = [MPMediaQuery playlistsQuery];
-    
     vector<PlaylistRef> playlists;
+
+    // Check media library authorization (should already be authorized from getArtists)
+    MPMediaLibraryAuthorizationStatus status = [MPMediaLibrary authorizationStatus];
+
+    if (status != MPMediaLibraryAuthorizationStatusAuthorized) {
+        NSLog(@"Media Library Access Not Authorized for playlists");
+        return playlists; // Return empty array if not authorized
+    }
+
+    MPMediaQuery *query = [MPMediaQuery playlistsQuery];
     
     // TODO: perhaps filter by the MPMediaPlaylistPropertyPlaylistAttributes property?
 //        enum {

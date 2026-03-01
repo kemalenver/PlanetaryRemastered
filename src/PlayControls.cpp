@@ -56,7 +56,13 @@ void PlayControls::createChildren( const Font &font, const Font &fontSmall, cons
                                             Area( uw*2, y1, uw*3, y2 ),  // on texture
                                             Area( uw*2, y0, uw*3, y1 ) );// off texture   
 
-    mPreviousTrackButton = new SimpleButton( PREV_TRACK, 
+	mAirPlayButton = new ToggleButton( AIRPLAY_CONTROL,
+                                            false,
+                                            uiButtonsTex,
+                                            Area( uw*5, y2, uw*6, y3 ),  // on texture (connected - col 6)
+                                            Area( uw*4, y2, uw*5, y3 ) );// off texture (disconnected - col 5)
+    
+    mPreviousTrackButton = new SimpleButton( PREV_TRACK,
                                              uiButtonsTex,
                                              Area( uw*3, y1, uw*4, y2 ),  // on texture
                                              Area( uw*3, y0, uw*4, y1 ) );// off texture
@@ -140,8 +146,9 @@ void PlayControls::addChildren()
 	addChild( BloomNodeRef(mCurrentTrackButton) );
     
     addChild( BloomNodeRef(mShowSettingsButton) );
+	addChild( BloomNodeRef(mAirPlayButton) );
 	addChild( BloomNodeRef(mAlphaButton) );
-	addChild( BloomNodeRef(mPlaylistButton) );
+//	addChild( BloomNodeRef(mPlaylistButton) );
     
     addChild( BloomNodeRef(mPreviousTrackButton) );
     addChild( BloomNodeRef(mPlayPauseButton) );
@@ -181,7 +188,9 @@ void PlayControls::setInterfaceSize( Vec2f interfaceSize )
     const float sliderHeight = 20.0f;
     const float sliderInset  = bSize * 2.0f + timeTexWidth;
     const bool  landscape    = interfaceSize.x > interfaceSize.y;
-    const float sliderWidth  = landscape ? 328.0f : 170.0f;
+    const bool  isIPhone     = (UI_USER_INTERFACE_IDIOM() == UIUserInterfaceIdiomPhone);
+    const float baseWidth    = landscape ? 328.0f : 170.0f;
+    const float sliderWidth  = isIPhone ? baseWidth - 50.0f : baseWidth;
 	const float buttonGap	 = landscape ? bSize*2.0f : bSize*1.5f;
     
     // FLY TO CURRENT TRACK-MOON BUTTON
@@ -213,11 +222,11 @@ void PlayControls::setInterfaceSize( Vec2f interfaceSize )
 	x2 = x1 + bSize;    
     mShowSettingsButton->setRect( x1, y1, x2, y2 );
 
-    // PLAYLIST BUTTON
-	x1 -= buttonGap;
+    // AIRPLAY BUTTON (right next to settings)
+	x1 -= bSize;
 	x2 = x1 + bSize;
-    mPlaylistButton->setRect( x1, y1, x2, y2 );	
-	
+    mAirPlayButton->setRect( x1, y1, x2, y2 );
+
 	// ALPHA BUTTON
 	x1 -= bSize;
 	x2 = x1 + bSize;
@@ -303,10 +312,13 @@ void PlayControls::setPlaylistButtonVisible( bool visible )
     
     if ( mPlaylistButton->isVisible() ) {
         // FIXME: make a bsize a class level constant and use if for the offset here?
-        mAlphaButton->setRect( mPlaylistButton->getRect().getOffset( Vec2f(-50.0f,0.0f) ) );        
+        
+        // NB DISABLING KEMAL
+//        mAlphaButton->setRect( mPlaylistButton->getRect().getOffset( Vec2f(-50.0f,0.0f) ) );
     }
     else {
-        mAlphaButton->setRect( mPlaylistButton->getRect() );        
+        // NB DISABLING KEMAL
+//        mAlphaButton->setRect( mPlaylistButton->getRect() );
     }
     
 }
